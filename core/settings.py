@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 import json
-import logging
 import copy
 from pathlib import Path
 
-log = logging.getLogger("anti_raid.settings")
 DEFAULTS = {
     "initialized": False,
     "setup_channel_id": None,
@@ -18,6 +16,7 @@ DEFAULTS = {
     "spam_action": "timeout",
     "unauthorized_action": "kick_invoker",
     "authorized_action": "ban_pair",
+    "kick_risky_bots": False,
     "log_channel_id": None,
     "bot_inviters": {},
     "bot_created_channels": {},
@@ -48,8 +47,8 @@ class GuildSettings:
                     }
                     for key, value in raw.items()
                 }
-            except (ValueError, OSError, TypeError):
-                log.exception("Could not load guild settings; using defaults")
+            except (ValueError, OSError, TypeError, AttributeError) as exc:
+                raise RuntimeError(f"Cannot load {path}. Repair the settings file before starting.") from exc
 
     def get(self, guild_id: int) -> dict:
         if guild_id not in self._values:
@@ -64,6 +63,17 @@ class GuildSettings:
             value["unauthorized_action"] = "ban_app"
             self.save()
         return value
+
+    def update(self, guild_id: int, **changes) -> None:
+        config = self.get(guild_id)
+        previous = config.copy()
+        config.update(changes)
+        try:
+            self.save()
+        except OSError:
+            config.clear()
+            config.update(previous)
+            raise
 
     def save(self) -> None:
         temporary = self.path.with_suffix(".tmp")

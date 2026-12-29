@@ -84,8 +84,7 @@ class ThreatAssessor:
         if non_self_channel_delete:
             reasons += ("bot deleted a channel not observed as created by that bot",)
         threshold = 9 if actor_is_bot else 13
-        hard_human_deletion_burst = sustained_deletion_burst and not actor_is_bot
-        should_defend = hard_human_deletion_burst or (
+        should_defend = (
             not (trusted or is_owner) and (
                 sustained_deletion_burst or rapid_channel_burst or non_self_channel_delete
                 or (score >= threshold and (actor_is_bot or len(counts) >= 3))

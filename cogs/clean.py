@@ -9,7 +9,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from core.texts import TextCatalog
-from core.ui import make_embed, owner_only
+from core.ui import confirm_operation, make_embed, owner_only
 
 _TEXT = TextCatalog(Path("locales/zh_TW.json"))
 log = logging.getLogger("anti_raid.clean")
@@ -21,6 +21,7 @@ class CleanCog(commands.Cog):
 
     @app_commands.command(name=_TEXT.get("clean.command_name"), description=_TEXT.get("clean.command_description"))
     @app_commands.describe(bot_id="機器人 User ID")
+    @app_commands.guild_only()
     async def clean(self, interaction: discord.Interaction, bot_id: str) -> None:
         texts = self.bot.texts
         if not owner_only(interaction):
@@ -60,6 +61,10 @@ class CleanCog(commands.Cog):
                 ephemeral=True,
             )
 
+        if candidates and not await confirm_operation(
+            interaction, texts.get("clean.confirm", bot_id=target_id, count=len(candidates))
+        ):
+            return
         semaphore = asyncio.Semaphore(3)
         deleted = 0
         failed = 0

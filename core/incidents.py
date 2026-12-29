@@ -16,6 +16,7 @@ class IncidentReporter:
         self.bot = bot
         self.incidents: dict[int, dict] = {}
         self.report_tasks: dict[int, asyncio.Task] = {}
+        self.dirty: set[int] = set()
         self.dm_messages: dict[int, discord.Message] = {}
         self.log_messages: dict[int, discord.Message] = {}
 
@@ -53,12 +54,18 @@ class IncidentReporter:
                 state["webhooks"].add(target_id)
 
     def queue(self, guild: discord.Guild) -> None:
+        self.dirty.add(guild.id)
         old_task = self.report_tasks.get(guild.id)
         if old_task and not old_task.done():
-            old_task.cancel()
+            return
 
         async def flush() -> None:
-            await asyncio.sleep(3)
+            while guild.id in self.dirty:
+                await asyncio.sleep(3)
+                self.dirty.discard(guild.id)
+                await publish()
+
+        async def publish() -> None:
             state = self.incidents.get(guild.id)
             if state is None:
                 return
@@ -100,8 +107,8 @@ class IncidentReporter:
         inviters = [f"<@{user_id}>（ID `{user_id}`）" for user_id in state["inviters"]]
         embed.add_field(
             name="來源與邀請者",
-            value="來源：" + ("\n".join(actors) if actors else "未取得")
-            + "\n邀請者：" + ("\n".join(inviters) if inviters else "未取得／不適用"),
+            value=("來源：" + ("\n".join(actors) if actors else "未取得")
+            + "\n邀請者：" + ("\n".join(inviters) if inviters else "未取得／不適用"))[:1024],
             inline=False,
         )
 
@@ -138,7 +145,6 @@ class IncidentReporter:
         candidates = (
             guild.get_channel(config.get("log_channel_id")) if config.get("log_channel_id") else None,
             guild.get_channel(config.get("setup_channel_id")) if config.get("setup_channel_id") else None,
-            discord.utils.get(guild.text_channels, name=self.bot.texts.get("setup.log_channel_name")),
         )
         for channel in dict.fromkeys(item for item in candidates if item is not None):
             try:

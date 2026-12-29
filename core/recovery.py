@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import discord
+
+from core.policy import is_whitelisted, raid_action
 
 log = logging.getLogger("anti_raid.recovery")
 
@@ -33,6 +36,27 @@ def _age(value: str | None) -> timedelta:
     return datetime.now(timezone.utc) - parsed
 
 
+async def restrict_bot(guild: discord.Guild, actor_id: int, action: str) -> str:
+    member = guild.get_member(actor_id) if hasattr(guild, "get_member") else None
+    if member and guild.me and member.top_role >= guild.me.top_role:
+        return "hierarchy"
+    target = discord.Object(id=actor_id)
+    reason = "Anti-raid: confirmed destructive bot activity"
+    try:
+        if action == "kick_bot":
+            await guild.kick(target, reason=reason)
+            return "kicked"
+        if action in ("ban_bot", "ban_pair"):
+            await guild.ban(target, reason=reason, delete_message_seconds=0)
+            return "banned"
+        return "skipped"
+    except discord.NotFound:
+        return "absent" if action == "kick_bot" else "failed"
+    except discord.HTTPException:
+        log.exception("Bot restriction failed in guild %s", guild.id)
+        return "failed"
+
+
 class RecoveryCoordinator:
     """Persistent, restartable response journal for one guild at a time."""
 
@@ -42,6 +66,9 @@ class RecoveryCoordinator:
         self.backups = backups
         self.settings = settings
         self.locks: dict[int, asyncio.Lock] = {}
+        self.channel_slots = asyncio.Semaphore(5)
+        self.channel_jobs = {}
+        self.channel_results = {}
 
     def path_for(self, guild_id: int, actor_id: int) -> Path:
         return self.root / f"{guild_id}_{actor_id}.json"
@@ -73,14 +100,10 @@ class RecoveryCoordinator:
     def read(self, guild_id: int, actor_id: int | None = None) -> dict | None:
         """With actor_id: that journal. Without: the oldest unfinished one,
         else a recently failed one (so periodic snapshots stay paused)."""
-        self._migrate(guild_id)
         if actor_id is not None:
+            self._migrate(guild_id)
             return self._load(self.path_for(guild_id, actor_id))
-        journals = [
-            data for path in self.root.glob(f"{guild_id}_*.json")
-            if (data := self._load(path))
-        ]
-        journals.sort(key=lambda data: data.get("started_at", ""))
+        journals = self.journals(guild_id)
         for data in journals:
             if data.get("status") not in FINISHED:
                 return data
@@ -88,6 +111,15 @@ class RecoveryCoordinator:
             if data.get("status") == "failed" and _age(data.get("finished_at")) < STALE_AFTER:
                 return data
         return None
+
+    def journals(self, guild_id: int) -> list[dict]:
+        self._migrate(guild_id)
+        journals = [
+            data for path in self.root.glob(f"{guild_id}_*.json")
+            if (data := self._load(path))
+        ]
+        journals.sort(key=lambda data: data.get("started_at", ""))
+        return journals
 
     async def add_evidence(
         self,
@@ -115,7 +147,7 @@ class RecoveryCoordinator:
         async with lock:
             journal = self.read(guild.id, actor_id)
             finished = bool(journal) and journal.get("status") in FINISHED
-            if not journal or (finished and _age(journal.get("finished_at")) > REOPEN_WINDOW):
+            if not journal or journal.get("skipped") or (finished and _age(journal.get("finished_at")) > REOPEN_WINDOW):
                 journal = {
                     "guild_id": guild.id,
                     "actor_id": actor_id,
@@ -168,7 +200,7 @@ class RecoveryCoordinator:
 
     async def respond(
         self, guild: discord.Guild, actor_id: int, actor_is_bot: bool,
-        *, source_already_restricted: bool = False,
+        *, restriction: str | None = None,
     ) -> dict:
         lock = self.locks.setdefault(guild.id, asyncio.Lock())
         async with lock:
@@ -176,6 +208,14 @@ class RecoveryCoordinator:
             if not journal or journal.get("status") == "complete":
                 return {"status": "missing"}
             if journal.get("status") == "failed":
+                return journal
+            config = self.settings.get(guild.id)
+            action = raid_action(config, actor_id)
+            member = guild.get_member(actor_id) if config.get("trusted_role_ids") else None
+            if (action == "alert" or actor_id == getattr(guild, "owner_id", None)
+                    or any(role.id in config["trusted_role_ids"] for role in getattr(member, "roles", ()))):
+                journal.update(status="complete", finished_at=_now(), skipped=True)
+                self._write(journal)
                 return journal
             attempts = journal.get("attempts", 0)
             last_activity = journal.get("updated_at") or journal.get("started_at")
@@ -190,21 +230,17 @@ class RecoveryCoordinator:
             journal.setdefault("cleaned", {"channels": 0, "roles": 0, "webhooks": 0, "messages": 0})
             self._write(journal)
 
-            # Repeat-safe operation: banning the same ID and deleting already
-            # removed resources do not create additional damage.
             if not journal["steps"].get("source_restricted"):
-                failure_count = len(journal["failures"])
-                actor_already_restricted = source_already_restricted
-                if not actor_already_restricted and actor_is_bot:
-                    try:
-                        await guild.ban(discord.Object(id=actor_id), reason="Anti-raid: correlated destructive activity", delete_message_seconds=0)
-                    except discord.NotFound:
-                        actor_already_restricted = True
-                    except (discord.Forbidden, discord.HTTPException) as exc:
-                        journal["failures"].append(f"ban:{type(exc).__name__}:{exc}")
-                elif not actor_already_restricted:
+                if actor_is_bot:
+                    result = restriction or await restrict_bot(guild, actor_id, action)
+                    journal["restriction"] = result
+                    journal["steps"]["source_restricted"] = result in ("kicked", "banned", "absent")
+                    if not journal["steps"]["source_restricted"]:
+                        journal["failures"].append(f"{action}:{result}")
+                else:
+                    failure_count = len(journal["failures"])
                     await self._revoke_dangerous_roles(guild, actor_id, journal)
-                journal["steps"]["source_restricted"] = actor_already_restricted or len(journal["failures"]) == failure_count
+                    journal["steps"]["source_restricted"] = len(journal["failures"]) == failure_count
                 self._write(journal)
 
             # Remove only resources proven to have been created by this source
@@ -229,7 +265,7 @@ class RecoveryCoordinator:
                     journal["log_restore"] = log_result
                     log_channel = guild.get_channel(config.get("log_channel_id")) if config.get("log_channel_id") else None
                     if log_channel is None:
-                        log_channel = discord.utils.get(guild.text_channels, name="logs")
+                        log_channel = guild.get_channel(config["setup_channel_id"]) if config.get("setup_channel_id") else None
                         if log_channel is not None:
                             config["log_channel_id"] = log_channel.id
                             config["setup_channel_id"] = log_channel.id
@@ -330,20 +366,69 @@ class RecoveryCoordinator:
                 except (discord.Forbidden, discord.HTTPException) as exc:
                     journal["failures"].append(f"revoke_role:{role.id}:{type(exc).__name__}")
 
+    async def remove_channel(self, guild, actor_id, channel_id, *, urgent=False):
+        """Share a deletion between urgent containment and journal recovery."""
+        key = (guild.id, actor_id, channel_id)
+        now = time.monotonic()
+        while self.channel_results:
+            oldest = next(iter(self.channel_results))
+            if now - self.channel_results[oldest][0] < 120:
+                break
+            self.channel_results.pop(oldest)
+        if key in self.channel_results:
+            return self.channel_results[key][1]
+        if key in self.channel_jobs:
+            return await asyncio.shield(self.channel_jobs[key])
+
+        async def remove():
+            async with self.channel_slots:
+                config = self.settings.get(guild.id)
+                if (raid_action(config, actor_id) == "alert"
+                        or channel_id in (config.get("setup_channel_id"), config.get("log_channel_id"))):
+                    return "protected"
+                channel = guild.get_channel(channel_id)
+                try:
+                    if channel is None and urgent:
+                        # The audit entry may precede the gateway channel cache.
+                        channel = await guild.fetch_channel(channel_id)
+                    if channel is None:
+                        return "missing"
+                    if (raid_action(config, actor_id) == "alert"
+                            or channel.id in (config.get("setup_channel_id"), config.get("log_channel_id"))):
+                        return "protected"
+                    await channel.delete(reason="Anti-raid: confirmed attacker-created channel")
+                    return "removed"
+                except discord.NotFound:
+                    return "missing"
+                except discord.HTTPException as exc:
+                    return type(exc).__name__
+
+        async def run():
+            try:
+                result = await remove()
+                if result in ("removed", "Forbidden"):
+                    self.channel_results[key] = (time.monotonic(), result)
+                return result
+            finally:
+                self.channel_jobs.pop(key, None)
+
+        job = self.channel_jobs[key] = asyncio.create_task(run())
+        return await asyncio.shield(job)
+
     async def _clean_evidence(self, guild: discord.Guild, journal: dict) -> None:
         evidence = journal["evidence"]
         semaphore = asyncio.Semaphore(3)
 
         async def delete_channel(channel_id: int) -> None:
-            channel = guild.get_channel(int(channel_id))
-            if channel is None:
+            completed = journal.setdefault("deleted_channel_ids", [])
+            if channel_id in completed:
                 return
-            async with semaphore:
-                try:
-                    await channel.delete(reason="Anti-raid: confirmed attacker-created channel")
-                    journal["cleaned"]["channels"] += 1
-                except (discord.Forbidden, discord.HTTPException) as exc:
-                    journal["failures"].append(f"channel:{channel_id}:{type(exc).__name__}")
+            result = await self.remove_channel(guild, journal["actor_id"], channel_id)
+            if result == "removed":
+                completed.append(channel_id)
+                journal["cleaned"]["channels"] += 1
+            elif result not in ("missing", "protected"):
+                journal["failures"].append(f"channel:{channel_id}:{result}")
 
         async def delete_role(role_id: int) -> None:
             role = guild.get_role(int(role_id))
@@ -379,7 +464,8 @@ class RecoveryCoordinator:
                 try:
                     hooks = await channel.webhooks()
                     for webhook in hooks:
-                        if webhook.id in webhook_ids:
+                        if (webhook.id in webhook_ids and webhook.type == discord.WebhookType.incoming
+                                and not is_whitelisted(self.settings.get(guild.id), webhook.id)):
                             await webhook.delete(reason="Anti-raid: confirmed attacker-created webhook")
                             journal["cleaned"]["webhooks"] += 1
                 except (discord.Forbidden, discord.HTTPException) as exc:

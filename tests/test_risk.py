@@ -10,14 +10,16 @@ from core.incidents import IncidentReporter
 
 
 class ThreatAssessorTests(unittest.TestCase):
-    def test_two_bot_channels_in_one_second_is_critical(self):
+    def test_three_bot_channels_in_two_seconds_is_critical(self):
         assessor = ThreatAssessor()
         first = assessor.observe(1, 20, "channel_create", actor_is_bot=True, now=0.0)
         second = assessor.observe(1, 20, "channel_create", actor_is_bot=True, now=0.4)
         self.assertFalse(first.should_defend)
-        self.assertTrue(second.should_defend)
-        self.assertEqual(second.level, "critical")
-        self.assertGreaterEqual(second.confidence, 0.9)
+        self.assertFalse(second.should_defend)
+        third = assessor.observe(1, 20, "channel_create", actor_is_bot=True, now=1.8)
+        self.assertTrue(third.should_defend)
+        self.assertEqual(third.level, "critical")
+        self.assertGreaterEqual(third.confidence, 0.9)
 
     def test_normal_human_channel_setup_does_not_trigger(self):
         assessor = ThreatAssessor()
@@ -36,7 +38,7 @@ class ThreatAssessorTests(unittest.TestCase):
         assessor = ThreatAssessor()
         for index, event in enumerate([
             "channel_delete", "channel_create", "role_delete", "role_create",
-            "webhook_create", "guild_update",
+            "webhook_create", "guild_update", "channel_delete",
         ]):
             result = assessor.observe(1, 10, event, actor_is_bot=False, is_owner=True, now=index * 0.1)
         self.assertFalse(result.should_defend)
@@ -65,7 +67,7 @@ class RecoveryJournalTests(unittest.IsolatedAsyncioTestCase):
 
             class Settings:
                 def __init__(self):
-                    self.config = {"log_channel_id": 9}
+                    self.config = {"enabled": True, "log_channel_id": 9}
 
                 def get(self, _guild_id):
                     return self.config
@@ -102,7 +104,7 @@ class RecoveryJournalTests(unittest.IsolatedAsyncioTestCase):
             coordinator._clean_messages = clean_messages
             guild = Guild()
             await coordinator.add_evidence(
-                guild, 456, True, "channel_create", 789, {"level": "critical"}
+                guild, 456, True, "channel_delete", 789, {"level": "critical"}
             )
             await coordinator.respond(guild, 456, True)
             self.assertEqual(order, ["ban", "clean", "log_restore", "snapshot_restore", "messages"])

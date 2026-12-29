@@ -10,7 +10,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 
 from core.texts import TextCatalog
-from core.ui import make_embed, owner_only
+from core.ui import confirm_operation, make_embed, owner_only
 
 _TEXT = TextCatalog(Path("locales/zh_TW.json"))
 log = logging.getLogger("anti_raid.backup_cog")
@@ -88,6 +88,8 @@ class BackupPanelView(discord.ui.View):
     @discord.ui.button(label="Restore backup", style=discord.ButtonStyle.danger)
     async def restore_backup(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
+        if not await confirm_operation(interaction, self.bot.texts.get("backup.restore_confirm")):
+            return
         try:
             result = await self.bot.backups.restore(
                 interaction.guild, self.bot.settings.get(interaction.guild_id)
@@ -149,7 +151,7 @@ class BackupCog(commands.Cog):
                         created_at = created_at.replace(tzinfo=timezone.utc)
                     if datetime.now(timezone.utc) - created_at < timedelta(days=1):
                         continue
-                log_id = config.get("log_channel_id")
+                log_id = config.get("setup_channel_id")
                 names = {log_id: "logs"} if log_id else {}
                 await self.bot.backups.snapshot(guild, names)
             except Exception:
@@ -163,6 +165,7 @@ class BackupCog(commands.Cog):
     @app_commands.command(
         name=_TEXT.get("backup.command_name"), description=_TEXT.get("backup.command_description")
     )
+    @app_commands.guild_only()
     async def backup(self, interaction: discord.Interaction) -> None:
         if not owner_only(interaction):
             return await interaction.response.send_message(

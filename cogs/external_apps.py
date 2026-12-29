@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections import Counter, defaultdict, deque
+from collections import defaultdict, deque
 
 import discord
 from discord.ext import commands
 
+from core.messages import MessageCleaner
 from core.notifications import send_alert
 from core.policy import is_whitelisted
 
@@ -14,8 +15,10 @@ from core.policy import is_whitelisted
 class ExternalAppsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.windows: dict[tuple[int, int], deque] = defaultdict(lambda: deque(maxlen=30))
-        self.action_at: dict[tuple[int, int], float] = {}
+        self.cleaner = MessageCleaner()
+        self.windows: dict[tuple[int, int, int], deque] = defaultdict(lambda: deque(maxlen=30))
+        self.action_at: dict[tuple, float] = {}
+        self.next_sweep = 0.0
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -25,7 +28,7 @@ class ExternalAppsCog(commands.Cog):
         if not config.get("enabled", False) or not config.get("unauthorized", True):
             return
         metadata = getattr(message, "interaction_metadata", None)
-        if metadata is None or not metadata.is_user_integration():
+        if not getattr(metadata, "user", None) or not metadata.is_user_integration():
             return
         await self.handle_message(message, config, metadata)
 
@@ -37,20 +40,32 @@ class ExternalAppsCog(commands.Cog):
         app = message.application
         app_name = getattr(app, "name", None) or getattr(message.author, "name", None) or "Discord 未提供名稱"
         invoker_name = getattr(metadata.user, "global_name", None) or getattr(metadata.user, "name", None) or "Discord 使用者"
-        key = (guild.id, invoker_id)
+        key = (guild.id, invoker_id, app_id)
         now = time.monotonic()
+        if now >= self.next_sweep:
+            self.next_sweep = now + 30
+            for source, items in list(self.windows.items()):
+                if not items or now - items[-1][0] > 10:
+                    self.windows.pop(source)
+            self.action_at = {k: t for k, t in self.action_at.items() if now - t < 60}
         window = self.windows[key]
         while window and now - window[0][0] > 10:
             window.popleft()
-        window.append((now, app_id, message.channel.id, message))
-        app_count = Counter(item[1] for item in window).get(app_id, 0)
-        channel_count = len({item[2] for item in window})
-        is_burst = app_count >= 5 or (channel_count >= 3 and app_count >= 3)
-        if not is_burst:
+        if any(item.id == message.id for _, item in window):
             return
+        window.append((now, message))
+        app_count = len(window)
+        channel_count = len({item.channel.id for _, item in window})
+        if app_count < 5 and not (channel_count >= 3 and app_count >= 3):
+            return
+        action = config.get("unauthorized_action", "kick_invoker")
+        if action not in ("kick_invoker", "ban_invoker", "ban_app"):
+            action = "alert"
+        cooldown = (*key, action)
         if is_whitelisted(config, invoker_id, app_id):
-            if now - self.action_at.get(key, 0) >= 60:
-                self.action_at[key] = now
+            cooldown = (*key, "exempt")
+            if cooldown not in self.action_at or now - self.action_at[cooldown] >= 60:
+                self.action_at[cooldown] = now
                 await send_alert(
                     self.bot, guild,
                     self.bot.texts.get(
@@ -60,40 +75,12 @@ class ExternalAppsCog(commands.Cog):
                     ),
                 )
             return
-        should_punish = now - self.action_at.get(key, 0) >= 60
-        if should_punish:
-            self.action_at[key] = now
-        action = config.get("unauthorized_action", "kick_invoker")
+        first = cooldown not in self.action_at or now - self.action_at[cooldown] >= 60
+        if first:
+            self.action_at[cooldown] = now
         texts = self.bot.texts
-        deleted_count = failed_count = 0
-        deletion_result = texts.get("defense.unauthorized_no_delete")
-        punishment_result = ""
-        if action == "alert":
-            if not should_punish:
-                return
-            punishment_result = texts.get("defense.unauthorized_no_action")
-        else:
-            targets = [message]
-            if should_punish:
-                targets = list({
-                    item[3].id: item[3] for item in window if item[1] == app_id
-                }.values())
 
-            async def delete_one(target: discord.Message) -> bool:
-                try:
-                    await target.delete()
-                    return True
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                    return False
-
-            delete_results = await asyncio.gather(*(delete_one(target) for target in targets))
-            deleted_count = sum(delete_results)
-            failed_count = len(delete_results) - deleted_count
-            deletion_result = texts.get(
-                "defense.unauthorized_delete_summary", deleted=deleted_count, failed=failed_count
-            )
-            if not should_punish:
-                return
+        async def punish():
             if action == "kick_invoker":
                 try:
                     await guild.kick(discord.Object(id=invoker_id), reason=texts.get("defense.reason_unauthorized"))
@@ -128,6 +115,20 @@ class ExternalAppsCog(commands.Cog):
                     punishment_result = texts.get(
                         "defense.unauthorized_ban_app_failed", app_name=app_name, app_id=app_id
                     )
+            return punishment_result
+
+        if action == "alert":
+            if not first:
+                return
+            deletion_result = texts.get("defense.unauthorized_no_delete")
+            punishment_result = texts.get("defense.unauthorized_no_action")
+        elif not first:
+            await self.cleaner.delete([message])
+            return
+        else:
+            targets = [item for _, item in window]
+            punishment_result, (deleted, failed) = await asyncio.gather(punish(), self.cleaner.delete(targets))
+            deletion_result = texts.get("defense.unauthorized_delete_summary", deleted=deleted, failed=failed)
         await send_alert(
             self.bot, guild,
             texts.get(

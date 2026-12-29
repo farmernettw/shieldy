@@ -107,16 +107,18 @@ class ExternalAppsView(discord.ui.View):
         config["initialized"] = True
         config["setup_channel_id"] = channel.id
         config["setup_message_id"] = interaction.message.id if interaction.message else config.get("setup_message_id")
-        config["log_channel_id"] = channel.id
+        if not config.get("log_channel_id"):
+            config["log_channel_id"] = channel.id
         self.cog.bot.settings.save()
         raid_cog = self.cog.bot.get_cog("BotRaidCog")
         if raid_cog is not None:
             await raid_cog.prime_bot_inviters(interaction.guild, config)
             await raid_cog.prime_bot_channel_creators(interaction.guild, config)
-        button.disabled = True
         if interaction.message:
+            activated = ExternalAppsView(self.cog)
+            activated.activate.disabled = True
             try:
-                await interaction.message.edit(view=self)
+                await interaction.message.edit(view=activated)
             except discord.HTTPException:
                 pass
         await interaction.followup.send(
@@ -147,16 +149,15 @@ class SetupCog(commands.Cog):
         config = self.bot.settings.get(guild.id)
         setup_id = config.get("setup_channel_id")
         channel = guild.get_channel(setup_id) if setup_id else None
-        if channel is None and not config.get("initialized"):
-            channel = discord.utils.get(guild.text_channels, name=texts.get("setup.channel_name"))
         if channel is None and config.get("enabled") and self.bot.backups.exists(guild.id):
-            restored = await self.bot.backups.restore(guild, config, log_channel_only=True)
-            if (
-                restored["status"] == "ok"
-                and config.get("log_channel_id")
-                and guild.get_channel(config["log_channel_id"]) is not None
-            ):
-                config["setup_channel_id"] = config["log_channel_id"]
+            # A custom alert destination must never become the private setup channel.
+            private = {**config, "log_channel_id": setup_id}
+            await self.bot.backups.restore(guild, private, log_channel_only=True)
+            restored_id = private.get("setup_channel_id")
+            if restored_id and guild.get_channel(restored_id):
+                config["setup_channel_id"] = restored_id
+                if config.get("log_channel_id") == setup_id:
+                    config["log_channel_id"] = restored_id
                 self.bot.settings.save()
                 return
 
@@ -180,7 +181,8 @@ class SetupCog(commands.Cog):
                 return
             config["setup_channel_id"] = channel.id
             if config.get("enabled"):
-                config["log_channel_id"] = channel.id
+                if config.get("log_channel_id") == setup_id:
+                    config["log_channel_id"] = channel.id
             else:
                 config["initialized"] = False
                 config["setup_message_id"] = None

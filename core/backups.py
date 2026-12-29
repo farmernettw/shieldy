@@ -209,13 +209,17 @@ class BackupStore:
         target_log_id = settings.get("log_channel_id")
         wanted_channels = backup["channels"]
         if log_channel_only:
-            selected = next((item for item in wanted_channels if item["id"] == target_log_id), None)
-            if selected is None:
+            selected = None
+            for target in (target_log_id, settings.get("setup_channel_id")):
+                if target is None:
+                    continue
                 selected = next(
                     (item for item in wanted_channels
-                     if item["name"] == "logs" and item["type"] in (0, 5)),
+                     if target in (item["id"], channel_map.get(str(item["id"]))) and item["type"] in (0, 5)),
                     None,
                 )
+                if selected:
+                    break
             wanted_channels = [selected] if selected else []
             if not wanted_channels:
                 return {"status": "missing_log_snapshot", "created": 0, "updated": 0, "failed": 1}
@@ -332,14 +336,10 @@ class BackupStore:
                     await channel.edit(**kwargs, reason=REASON)
                     result["updated"] += 1
                 channel_map[str(old_id)] = channel.id
-                if old_id == target_log_id:
+                if target_log_id in (old_id, mapped_id):
                     settings["log_channel_id"] = channel.id
                 setup_channel_id = settings.get("setup_channel_id")
-                if old_id == setup_channel_id or (
-                    setup_channel_id is None
-                    and channel_data["name"] == "logs"
-                    and channel_data["type"] in (0, 5)
-                ):
+                if setup_channel_id in (old_id, mapped_id):
                     settings["setup_channel_id"] = channel.id
                 # Persist ID remaps after each resource so a restart cannot
                 # cause a second replacement to be created for the same item.

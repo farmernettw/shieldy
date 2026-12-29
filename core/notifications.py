@@ -14,8 +14,6 @@ async def send_alert(bot, guild: discord.Guild, text: str) -> None:
     candidates = (
         guild.get_channel(config.get("log_channel_id")) if config.get("log_channel_id") else None,
         guild.get_channel(config.get("setup_channel_id")) if config.get("setup_channel_id") else None,
-        discord.utils.get(guild.text_channels, name=bot.texts.get("setup.log_channel_name")),
-        discord.utils.get(guild.text_channels, name=bot.texts.get("setup.channel_name")),
     )
     for channel in dict.fromkeys(item for item in candidates if item is not None):
         try:

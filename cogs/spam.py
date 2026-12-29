@@ -1,128 +1,121 @@
 from __future__ import annotations
 
-import logging
+import asyncio
 import time
 from collections import defaultdict, deque
 from datetime import timedelta
-from difflib import SequenceMatcher
-from pathlib import Path
 
 import discord
 from discord.ext import commands
 
+from core.messages import MessageCleaner, signature, similar
 from core.notifications import send_alert
 from core.policy import is_whitelisted
-from core.texts import TextCatalog
 from core.ui import make_embed
 
-log = logging.getLogger("anti_raid.spam")
-_TEXT = TextCatalog(Path("locales/zh_TW.json"))
 LEVELS = {"Low": (7, 0.92), "Medium": (5, 0.82), "High": (4, 0.70)}
 
 
 class SpamCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
-        self.messages: dict[tuple[int, int], deque] = defaultdict(lambda: deque(maxlen=12))
-        self.action_at: dict[tuple[int, int], float] = {}
+        self.messages = defaultdict(lambda: deque(maxlen=20))
+        self.action_at = {}
+        self.next_sweep = 0.0
+        self.cleaner = MessageCleaner()
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
-        if message.guild is None:
+        guild = message.guild
+        if guild is None or getattr(message, "interaction_metadata", None) is not None:
             return
-        # Interaction replies belong to the application flow; do not punish
-        # the invoking member as if they authored the reply text.
-        if getattr(message, "interaction_metadata", None) is not None:
+        hook = message.webhook_id
+        if message.author.bot and not hook:
             return
-        webhook_id = message.webhook_id
-        if message.author.bot and webhook_id is None:
+        config = self.bot.settings.get(guild.id)
+        if not config["enabled"] or not config["spam"]:
             return
-        config = self.bot.settings.get(message.guild.id)
-        if not config.get("enabled", False) or not config.get("spam", True):
-            return
-        count_limit, similarity = LEVELS.get(config.get("strictness", "Medium"), LEVELS["Medium"])
         now = time.monotonic()
-        # Keep webhook IDs separate from member IDs in the per-source rate window.
-        key = (message.guild.id, webhook_id or message.author.id)
+        if now >= self.next_sweep:
+            self.next_sweep = now + 30
+            for source, items in list(self.messages.items()):
+                if not items or now - items[-1][0] > 8:
+                    self.messages.pop(source)
+            self.action_at = {k: t for k, t in self.action_at.items() if now - t < 60}
+        key = (guild.id, hook, hook or message.author.id)
         recent = self.messages[key]
         while recent and now - recent[0][0] > 8:
             recent.popleft()
-        content = message.content.strip().casefold()
-        similar_count = sum(
-            1 for _, previous in recent
-            if content and (previous == content or (
-                len(content) >= 20 and SequenceMatcher(None, previous, content).ratio() >= similarity
-            ))
+        if any(item.id == message.id for _, _, item in recent):
+            return
+        content = signature(message)
+        recent.append((now, content, message))
+        count, threshold = LEVELS.get(config["strictness"], LEVELS["Medium"])
+        if len(recent) < (3 if hook else count):
+            return
+        matches = [item for _, previous, item in recent if similar(content, previous, threshold)]
+        # Variable embeds may have no text. Only webhooks use a separate high-rate signal.
+        if hook and (len(recent) >= 15 or sum(item.mention_everyone for _, _, item in recent) >= 3):
+            targets = [item for _, _, item in recent]
+        elif len(recent) >= count and len(matches) >= max(3, count - 1):
+            targets = matches
+        else:
+            return
+        exempt = is_whitelisted(config, message.author.id, hook)
+        action = "exempt" if exempt else "webhook" if hook else config["spam_action"]
+        cooldown = (*key, action)
+        if cooldown in self.action_at and now - self.action_at[cooldown] < 60:
+            if not exempt:
+                await self.cleaner.delete([message])
+            return
+        self.action_at[cooldown] = now
+        if exempt:
+            await send_alert(self.bot, guild, self.bot.texts.get(
+                "defense.spam_whitelisted", user=message.author.mention, channel=message.channel.mention))
+            return
+        result, (removed, failed) = await asyncio.gather(
+            self.apply(message, config, action), self.cleaner.delete(targets)
         )
-        recent.append((now, content))
-        if len(recent) < count_limit or not (similar_count >= 2 or len(recent) >= count_limit + 2):
-            return
+        await send_alert(self.bot, guild, self.bot.texts.get(
+            "defense.spam_summary", source=hook or message.author.id, channel=message.channel.mention,
+            matches=len(matches), removed=removed, failed=failed, result=result))
 
-        if is_whitelisted(config, message.author.id):
-            if now - self.action_at.get(key, 0) >= 60:
-                self.action_at[key] = now
-                await send_alert(
-                    self.bot, message.guild,
-                    self.bot.texts.get("defense.spam_whitelisted", user=message.author.mention,
-                                       channel=message.channel.mention),
-                )
-            return
-
-        deleted = False
+    async def apply(self, message, config, action):
+        texts = self.bot.texts
+        guild = message.guild
+        if message.webhook_id:
+            try:
+                webhook = await self.bot.fetch_webhook(message.webhook_id)
+                if (webhook.guild_id != guild.id or webhook.type != discord.WebhookType.incoming
+                        or is_whitelisted(config, webhook.id) or not config["spam"] or not config["enabled"]):
+                    return texts.get("defense.webhook_skipped")
+                await webhook.delete(reason="Anti-spam: webhook burst")
+                return texts.get("defense.webhook_spam_removed", webhook_id=webhook.id)
+            except discord.HTTPException:
+                return texts.get("defense.webhook_spam_remove_failed", webhook_id=message.webhook_id)
+        if action not in ("warn", "timeout", "kick", "ban"):
+            return texts.get("panel.invalid_action")
+        member = message.author if isinstance(message.author, discord.Member) else guild.get_member(message.author.id)
+        reason = texts.get("defense.reason_timeout")
+        label = texts.get(f"defense.action_names.{action}")
         try:
-            await message.delete()
-            deleted = True
-            if now - self.action_at.get(key, 0) < 60:
-                return
-            self.action_at[key] = now
-            if webhook_id is not None:
-                try:
-                    webhook = await self.bot.fetch_webhook(webhook_id)
-                    await webhook.delete(reason="Anti-spam: repetitive webhook messages")
-                    result = self.bot.texts.get("defense.webhook_spam_removed", webhook_id=webhook_id)
-                except (discord.Forbidden, discord.NotFound, discord.HTTPException):
-                    result = self.bot.texts.get("defense.webhook_spam_remove_failed", webhook_id=webhook_id)
-                await send_alert(self.bot, message.guild, result)
-                return
-            action = config.get("spam_action", "timeout")
-            reason = self.bot.texts.get("defense.reason_timeout")
-            member = message.author if isinstance(message.author, discord.Member) else message.guild.get_member(message.author.id)
-            action_name = self.bot.texts.get(f"defense.action_names.{action}")
             if action == "warn":
                 await message.channel.send(
-                    embed=make_embed(
-                        self.bot.texts.get("defense.alert_title"),
-                        self.bot.texts.get("defense.spam_warn", user=message.author.mention),
-                        discord.Color.orange(),
-                    ),
-                    allowed_mentions=discord.AllowedMentions(users=[member] if member else []),
-                )
-            elif action == "timeout" and member:
+                    embed=make_embed(texts.get("defense.alert_title"),
+                                     texts.get("defense.spam_warn", user=message.author.mention), discord.Color.orange()),
+                    allowed_mentions=discord.AllowedMentions.none())
+            elif not member or member.id == guild.owner_id:
+                return texts.get("defense.spam_failed", action=label)
+            elif action == "timeout":
                 minutes = max(1, min(1440, int(config.get("spam_timeout_minutes", 10))))
                 await member.timeout(discord.utils.utcnow() + timedelta(minutes=minutes), reason=reason)
-            elif action == "kick" and member:
+            elif action == "kick":
                 await member.kick(reason=reason)
-            elif action == "ban" and member:
-                await message.guild.ban(member, reason=reason, delete_message_seconds=0)
-            await send_alert(
-                self.bot, message.guild,
-                self.bot.texts.get(
-                    "defense.spam_punished", user=message.author.mention,
-                    channel=message.channel.mention, action=action_name,
-                ),
-            )
-        except (discord.Forbidden, discord.HTTPException, AttributeError):
-            log.warning("Could not apply configured spam punishment in guild %s", message.guild.id)
-            await send_alert(
-                self.bot, message.guild,
-                self.bot.texts.get(
-                    "defense.spam_punishment_failed", user=message.author.mention,
-                    delete_result=self.bot.texts.get(
-                        "defense.spam_message_deleted" if deleted else "defense.spam_message_delete_failed"
-                    ),
-                    action=self.bot.texts.get(f"defense.action_names.{config.get('spam_action', 'timeout')}"),
-                ),
-            )
+            elif action == "ban":
+                await guild.ban(member, reason=reason, delete_message_seconds=0)
+            return texts.get("defense.spam_applied", action=label)
+        except (discord.HTTPException, ValueError, TypeError):
+            return texts.get("defense.spam_failed", action=label)
 
 
 async def setup(bot: commands.Bot) -> None:
